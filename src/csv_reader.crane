@@ -1,0 +1,136 @@
+module csv_reader
+
+import std.string
+
+// Parse one RFC-4180-style CSV line. Handles quoted fields, embedded commas,
+// and doubled quotes. The trailing CR of a CRLF line is ignored.
+pub fun parseCsvLine(text: ref String) -> List<String> {
+  var fields: List<String> = list()
+  var n = text.len()
+  if n > 0 && text[n - 1] == 13 {
+    n = n - 1
+  }
+  var i = 0
+  while i < n {
+    if text[i] == 34 {
+      var start = i + 1
+      var j = start
+      var escaped = false
+      while j < n {
+        if text[j] == 34 {
+          if j + 1 < n && text[j + 1] == 34 {
+            escaped = true
+            j = j + 2
+            continue
+          }
+          break
+        }
+        j = j + 1
+      }
+      var value = ""
+      if escaped {
+        var raw = text[start..j]
+        var from = "\"\""
+        var to = "\""
+        value = string.replace(ref raw, ref from, ref to)
+      } else {
+        value = text[start..j]
+      }
+      fields.push(value)
+      i = j
+      if i < n {
+        i = i + 1
+      }
+      while i < n && (text[i] == 32 || text[i] == 9) {
+        i = i + 1
+      }
+      if i < n && text[i] == 44 {
+        i = i + 1
+        if i >= n {
+          fields.push("")
+          break
+        }
+      } else if i < n {
+        // Malformed trailing text after a quoted field: skip to the next
+        // delimiter rather than inventing extra fields.
+        while i < n && text[i] != 44 {
+          i = i + 1
+        }
+        if i < n {
+          i = i + 1
+          if i >= n {
+            fields.push("")
+            break
+          }
+        } else {
+          break
+        }
+      }
+    } else {
+      var start = i
+      while i < n && text[i] != 44 {
+        i = i + 1
+      }
+      fields.push(text[start..i])
+      if i < n {
+        i = i + 1
+        if i >= n {
+          fields.push("")
+          break
+        }
+      }
+    }
+  }
+  if fields.len() == 0 {
+    fields.push("")
+  }
+  return fields
+}
+
+pub fun findColumn(header: ref List<String>, name: ref String) -> Int {
+  var i = 0
+  while i < header.len() {
+    if header[i] == name {
+      return i
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+// Quote one CSV field using pandas' default minimal quoting. Fields with a
+// delimiter, quote, or newline are wrapped in double quotes and any embedded
+// quote is doubled.
+pub fun csvField(text: ref String) -> String {
+  var needsQuotes = false
+  var i = 0
+  while i < text.len() {
+    var b = text[i]
+    if b == 44 || b == 34 || b == 10 || b == 13 {
+      needsQuotes = true
+    }
+    i = i + 1
+  }
+  if !needsQuotes {
+    return text.clone()
+  }
+  var quote = "\""
+  var doubled = "\"\""
+  var escaped = string.replace(text, ref quote, ref doubled)
+  return "\"" + escaped + "\""
+}
+
+pub fun joinCsv(fields: ref List<String>) -> String {
+  var result = ""
+  var comma = ","
+  var i = 0
+  while i < fields.len() {
+    if i > 0 {
+      result = result + comma
+    }
+    var value = csvField(fields[i])
+    result = result + value
+    i = i + 1
+  }
+  return result
+}

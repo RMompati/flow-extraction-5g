@@ -1,0 +1,42 @@
+module format_util
+
+import std.string
+
+// Format a Float with enough digits to round-trip, and keep the trailing
+// ".0" that Python/pandas write for integral floating-point values.
+pub fun floatText(value: Float) -> String {
+  var text = "{value:.17g}"
+  if text == "inf" || text == "-inf" || text == "nan" {
+    return "0.0"
+  }
+  var dot = "."
+  var expLower = "e"
+  var expUpper = "E"
+  if text.indexOf(ref dot).isNone() && text.indexOf(ref expLower).isNone() && text.indexOf(ref expUpper).isNone() {
+    return text + ".0"
+  }
+  return text
+}
+
+pub fun intText(value: Int) -> String {
+  return "{value}"
+}
+
+pub fun boolText(value: Bool) -> String {
+  if value {
+    return "True"
+  }
+  return "False"
+}
+
+// Reproduce the reference pipeline's final `pd.to_numeric(errors="coerce")`
+// pass over string columns such as quic_cid and raknet_phase. Numeric values
+// survive as floating-point text; everything else becomes 0.0.
+pub fun numericCoercion(raw: ref String) -> String {
+  var trimmed = raw.trim()
+  var parsed = string.toFloat(ref trimmed)
+  if parsed.isNone() {
+    return "0.0"
+  }
+  return floatText(parsed.unwrap())
+}

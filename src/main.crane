@@ -1,0 +1,356 @@
+import std.args
+import std.fs
+import std.os
+import std.path
+import std.string
+import csv_reader
+import time_util
+import raknet
+import packet
+import flow
+import output
+
+fun usage() -> Unit {
+  var text = "usage: flow_extract <input.csv> <out_dir> [--app-label X] [--activity X] [--category X] [--idle-timeout N] [--active-timeout N] [--no-proto-timeouts]"
+  os.writeStderrLine(ref text)
+}
+
+fun readLineOrExit(reader: mut ref fs.LineReader) -> Option<String> {
+  var result = reader.readLine()
+  if result.isErr() {
+    var message = "error: cannot read input file"
+    os.writeStderrLine(ref message)
+    os.exitProcess(1)
+  }
+  return result.unwrap()
+}
+
+fun keepStemByte(b: Int) -> Bool {
+  if b >= 48 && b <= 57 {
+    return true
+  }
+  if b >= 65 && b <= 90 {
+    return true
+  }
+  if b >= 97 && b <= 122 {
+    return true
+  }
+  return b == 95 || b == 46 || b == 45
+}
+
+fun sanitizeStem(stem: ref String) -> String {
+  var result = ""
+  var i = 0
+  var inRun = false
+  while i < stem.len() {
+    var b = stem[i]
+    if keepStemByte(b) {
+      result = result + stem[i..i + 1]
+      inRun = false
+    } else {
+      if !inRun {
+        result = result + "_"
+        inRun = true
+      }
+    }
+    i = i + 1
+  }
+  return result
+}
+
+// Exact-match copy of the expected-protocol table in final/tflows.py.
+fun expectedProtos(appLabel: ref String) -> List<String> {
+  var normalized = appLabel.toLower()
+  var space = " "
+  var dash = "-"
+  var underscore = "_"
+  normalized = string.replace(ref normalized, ref space, ref underscore)
+  normalized = string.replace(ref normalized, ref dash, ref underscore)
+  if normalized == "geforce_now" {
+    return list("UDP")
+  }
+  if normalized == "kt_gamebox" {
+    return list("UDP")
+  }
+  if normalized == "afreectv" {
+    return list("TCP")
+  }
+  if normalized == "naver_now" {
+    return list("TCP")
+  }
+  if normalized == "youtube_live" {
+    return list("GQUIC")
+  }
+  if normalized == "roblox" {
+    return list("RAKNET")
+  }
+  if normalized == "zepeto" {
+    return list("TCP")
+  }
+  if normalized == "battleground" {
+    return list("UDP")
+  }
+  if normalized == "teamfight_tactics" {
+    return list("UDP")
+  }
+  if normalized == "netflix" {
+    return list("TCP")
+  }
+  if normalized == "youtube" {
+    return list("QUIC")
+  }
+  if normalized == "google_meet" {
+    return list("UDP")
+  }
+  if normalized == "ms_teams" {
+    return list("UDP")
+  }
+  if normalized == "zoom" {
+    return list("UDP")
+  }
+  return list()
+}
+
+fun main() -> Unit {
+  var parsed = args.parse()
+  var positions = parsed.positional()
+  if positions.len() < 2 {
+    usage()
+    os.exitProcess(2)
+  }
+  var input = positions[0].clone()
+  var outDir = positions[1].clone()
+  fs.mkdir(outDir.clone())
+
+  var inputDir = path.dirname(ref input)
+  var parentName = path.basename(ref inputDir)
+  var parentLower = parentName.toLower()
+  var underscore = "_"
+  var parts = parentLower.split(ref underscore)
+  var appLabel = "unknown"
+  if parts.len() > 0 {
+    appLabel = parts[0].clone()
+  }
+  var activity = "general"
+  if parts.len() > 1 {
+    activity = parts[1].clone()
+  }
+  var grandDir = path.dirname(ref inputDir)
+  var categoryLabel = "unknown"
+  if fs.exists(grandDir.clone()) {
+    categoryLabel = path.basename(ref grandDir)
+  }
+  var sourceFile = path.basename(ref input)
+
+  var appOpt = parsed.getOption("app-label")
+  if appOpt.isSome() {
+    appLabel = appOpt.unwrap()
+  }
+  var activityOpt = parsed.getOption("activity")
+  if activityOpt.isSome() {
+    activity = activityOpt.unwrap()
+  }
+  var categoryOpt = parsed.getOption("category")
+  if categoryOpt.isSome() {
+    categoryLabel = categoryOpt.unwrap()
+  }
+
+  var idleTimeout = 60
+  var activeTimeout = 300
+  var idleTimeoutOpt = parsed.getOption("idle-timeout")
+  if idleTimeoutOpt.isSome() {
+    var timeoutText = idleTimeoutOpt.unwrap()
+    var timeoutValue = string.toInt(ref timeoutText)
+    if timeoutValue.isSome() {
+      idleTimeout = timeoutValue.unwrap()
+    }
+  }
+  var activeTimeoutOpt = parsed.getOption("active-timeout")
+  if activeTimeoutOpt.isSome() {
+    var timeoutText = activeTimeoutOpt.unwrap()
+    var timeoutValue = string.toInt(ref timeoutText)
+    if timeoutValue.isSome() {
+      activeTimeout = timeoutValue.unwrap()
+    }
+  }
+  var timeoutProtos: List<String> = list()
+  var timeoutIdles: List<Int> = list()
+  var timeoutActives: List<Int> = list()
+  if !parsed.hasFlag("no-proto-timeouts") {
+    timeoutProtos = list("UDP", "QUIC", "GQUIC", "RAKNET", "TCP")
+    timeoutIdles = list(30, 30, 30, 30, 60)
+    timeoutActives = list(60, 60, 60, 60, 3600)
+  }
+
+  var readerResult = fs.openLines(input.clone())
+  if readerResult.isErr() {
+    var message = "error: cannot open input file"
+    os.writeStderrLine(ref message)
+    os.exitProcess(1)
+  }
+  var reader = readerResult.unwrap()
+
+  var headerFields: List<String> = list()
+  var headerFound = false
+  while !headerFound {
+    var headerOpt = readLineOrExit(ref mut reader)
+    if headerOpt.isNone() {
+      var message = "error: input file is empty"
+      os.writeStderrLine(ref message)
+      os.exitProcess(1)
+    }
+    var headerLine = headerOpt.unwrap()
+    if headerLine.trim().len() > 0 {
+      headerFields = csv_reader.parseCsvLine(ref headerLine)
+      headerFound = true
+    }
+  }
+  var timeName = "Time"
+  var srcName = "Source"
+  var dstName = "Destination"
+  var protoName = "Protocol"
+  var lenName = "Length"
+  var infoName = "Info"
+  var srcPortName = "Src_Port"
+  var dstPortName = "Dst_Port"
+  var colTime = csv_reader.findColumn(ref headerFields, ref timeName)
+  var colSrc = csv_reader.findColumn(ref headerFields, ref srcName)
+  var colDst = csv_reader.findColumn(ref headerFields, ref dstName)
+  var colProto = csv_reader.findColumn(ref headerFields, ref protoName)
+  var colLen = csv_reader.findColumn(ref headerFields, ref lenName)
+  var colInfo = csv_reader.findColumn(ref headerFields, ref infoName)
+  var colSrcPort = csv_reader.findColumn(ref headerFields, ref srcPortName)
+  var colDstPort = csv_reader.findColumn(ref headerFields, ref dstPortName)
+  if colTime < 0 || colSrc < 0 || colDst < 0 || colProto < 0 || colLen < 0 || colInfo < 0 {
+    var message = "error: input CSV is missing a required column"
+    os.writeStderrLine(ref message)
+    os.exitProcess(1)
+  }
+  var needed = colTime
+  if colSrc > needed {
+    needed = colSrc
+  }
+  if colDst > needed {
+    needed = colDst
+  }
+  if colProto > needed {
+    needed = colProto
+  }
+  if colLen > needed {
+    needed = colLen
+  }
+  if colInfo > needed {
+    needed = colInfo
+  }
+  if colSrcPort > needed {
+    needed = colSrcPort
+  }
+  if colDstPort > needed {
+    needed = colDstPort
+  }
+
+  var tables = raknet.makeTables()
+  var timeWindows: List<Float> = list(0.5, 1.0, 2.0, 3.0, 5.0, 10.0)
+  var histEdges: List<Int> = list(0, 64, 128, 256, 512, 1024, 1500, 9000)
+  var idleDeadlines: List<Float> = list()
+  var idleGens: List<Int> = list()
+  var idleIndices: List<Int> = list()
+  var activeDeadlines: List<Float> = list()
+  var activeGens: List<Int> = list()
+  var activeIndices: List<Int> = list()
+  var idleHeap = flow.TimeoutHeap(idleDeadlines, idleGens, idleIndices)
+  var activeHeap = flow.TimeoutHeap(activeDeadlines, activeGens, activeIndices)
+  var active: Map<String, Int> = Map()
+  var allFlows: List<flow.Flow> = list()
+  var finished: List<Int> = list()
+  var extractor = flow.Extractor(active, allFlows, finished, idleHeap, activeHeap, 0, idleTimeout, activeTimeout, timeWindows, histEdges, 100, timeoutProtos, timeoutIdles, timeoutActives)
+
+  while true {
+    var nextLineOpt = readLineOrExit(ref mut reader)
+    if nextLineOpt.isNone() {
+      break
+    }
+    var line = nextLineOpt.unwrap()
+    if line.trim().len() == 0 {
+      continue
+    }
+    val fields = csv_reader.parseCsvLine(ref line)
+    if fields.len() <= needed {
+      continue
+    }
+    var tsOpt = time_util.parseTimestampFull(fields[colTime])
+    if tsOpt.isNone() {
+      continue
+    }
+    var ts = tsOpt.unwrap()
+    var lengthText = fields[colLen].trim()
+    if lengthText.len() == 0 {
+      continue
+    }
+    var lengthOpt = string.toInt(ref lengthText)
+    var lengthValid = false
+    var lengthValue = 0
+    if lengthOpt.isSome() {
+      lengthValid = true
+      lengthValue = lengthOpt.unwrap()
+    }
+    var info = packet.parseInfo(fields[colInfo], ref tables)
+    if colSrcPort >= 0 {
+      var hintText = fields[colSrcPort].trim()
+      if hintText.len() > 0 {
+        var hintOpt = string.toInt(ref hintText)
+        if hintOpt.isSome() {
+          info.srcPort = hintOpt.unwrap()
+        }
+      }
+    }
+    if colDstPort >= 0 {
+      var hintText = fields[colDstPort].trim()
+      if hintText.len() > 0 {
+        var hintOpt = string.toInt(ref hintText)
+        if hintOpt.isSome() {
+          info.dstPort = hintOpt.unwrap()
+        }
+      }
+    }
+    extractor.processPacket(fields[colSrc], fields[colDst], fields[colProto], ts.epoch, ref ts.raw, ts.ns, ref info, lengthValid, lengthValue)
+  }
+  reader.close()
+  extractor.closeAllEof()
+
+  var expected = expectedProtos(ref appLabel)
+  var fi = 0
+  while fi < extractor.flows.len() {
+    extractor.flows[fi].appLabel = appLabel.clone()
+    if expected.len() > 0 {
+      var matched = false
+      var ei = 0
+      while ei < expected.len() {
+        if extractor.flows[fi].protoFamily == expected[ei] {
+          matched = true
+        }
+        ei = ei + 1
+      }
+      if !matched {
+        extractor.flows[fi].appLabel = "other"
+      }
+    }
+    fi = fi + 1
+  }
+
+  var labels = output.Labels(appLabel.clone(), activity.clone(), categoryLabel.clone(), sourceFile.clone())
+  var stem = path.stem(ref input)
+  var baseStem = sanitizeStem(ref stem)
+  var rawName = baseStem + ".flows.csv"
+  var aggName = baseStem + ".flows_agg.csv"
+  var rawPath = path.join(ref outDir, ref rawName)
+  var aggPath = path.join(ref outDir, ref aggName)
+  var writeResult = output.writeOutputs(rawPath.clone(), aggPath.clone(), ref extractor.flows, ref extractor.finished, ref labels, ref extractor.timeWindows, ref extractor.histEdges, extractor.seqMaxLen)
+  if writeResult.isErr() {
+    var message = "error: cannot write output files"
+    os.writeStderrLine(ref message)
+    os.exitProcess(1)
+  }
+  var summary = "flows=" + extractor.finished.len() + " raw=" + rawPath + " agg=" + aggPath
+  println(summary)
+}

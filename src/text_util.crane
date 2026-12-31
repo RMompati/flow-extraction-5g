@@ -1,0 +1,123 @@
+module text_util
+
+import std.string
+
+pub fun isDigitByte(b: Int) -> Bool {
+  return b >= 48 && b <= 57
+}
+
+pub fun isWordByte(b: Int) -> Bool {
+  if b >= 48 && b <= 57 {
+    return true
+  }
+  if b >= 65 && b <= 90 {
+    return true
+  }
+  if b >= 97 && b <= 122 {
+    return true
+  }
+  return b == 95
+}
+
+pub fun isSpaceByte(b: Int) -> Bool {
+  return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+pub fun asciiLowerByte(b: Int) -> Int {
+  if b >= 65 && b <= 90 {
+    return b + 32
+  }
+  return b
+}
+
+pub fun listContains(items: ref List<String>, value: ref String) -> Bool {
+  var i = 0
+  while i < items.len() {
+    if items[i] == value {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+pub fun joinStrings(items: ref List<String>, sep: ref String) -> String {
+  var result = ""
+  var i = 0
+  while i < items.len() {
+    if i > 0 {
+      result = result + sep
+    }
+    result = result + items[i]
+    i = i + 1
+  }
+  return result
+}
+
+// Case-insensitive ASCII match of a lowercase needle at a byte position.
+pub fun matchFoldAt(text: ref String, pos: Int, lowerNeedle: ref String) -> Bool {
+  if pos < 0 {
+    return false
+  }
+  if pos + lowerNeedle.len() > text.len() {
+    return false
+  }
+  var i = 0
+  while i < lowerNeedle.len() {
+    var b = asciiLowerByte(text[pos + i])
+    if b != lowerNeedle[i] {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+// Case-sensitive literal match at a byte position.
+pub fun matchLiteralAt(text: ref String, pos: Int, literal: ref String) -> Bool {
+  if pos < 0 {
+    return false
+  }
+  if pos + literal.len() > text.len() {
+    return false
+  }
+  var i = 0
+  while i < literal.len() {
+    if text[pos + i] != literal[i] {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+// Case-insensitive ASCII substring search with regex-like word boundaries.
+pub fun containsWord(text: ref String, lowerNeedle: ref String) -> Bool {
+  var m = lowerNeedle.len()
+  if m == 0 {
+    return false
+  }
+  var pos = 0
+  while pos + m <= text.len() {
+    var beforeOk = pos == 0 || !isWordByte(text[pos - 1])
+    var afterOk = pos + m == text.len() || !isWordByte(text[pos + m])
+    if beforeOk && afterOk && matchFoldAt(text, pos, lowerNeedle) {
+      return true
+    }
+    pos = pos + 1
+  }
+  return false
+}
+
+pub fun hexDigitValue(b: Int) -> Int {
+  if b >= 48 && b <= 57 {
+    return b - 48
+  }
+  if b >= 97 && b <= 102 {
+    return b - 97 + 10
+  }
+  if b >= 65 && b <= 70 {
+    return b - 65 + 10
+  }
+  return -1
+}

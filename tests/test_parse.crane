@@ -1,0 +1,66 @@
+import csv_reader
+import time_util
+
+fun assertNear(actual: Float, expected: Float) -> Unit {
+  var delta = actual - expected
+  if delta < 0.0 {
+    delta = 0.0 - delta
+  }
+  assert(delta < 0.000001)
+}
+
+fun test_csv_quoted_fields() -> Unit {
+  var header = "\"No.\",\"Time\",\"Source\""
+  var fields = csv_reader.parseCsvLine(ref header)
+  assert(fields.len() == 3)
+  assert(fields[0] == "No.")
+  assert(fields[1] == "Time")
+  assert(fields[2] == "Source")
+}
+
+fun test_csv_commas_and_escaped_quotes() -> Unit {
+  var line = "a,\"b,c\",\"d\"\"e\""
+  var fields = csv_reader.parseCsvLine(ref line)
+  assert(fields.len() == 3)
+  assert(fields[0] == "a")
+  assert(fields[1] == "b,c")
+  assert(fields[2] == "d\"e")
+}
+
+fun test_csv_trailing_and_empty_fields() -> Unit {
+  var line = "a,,c,"
+  var fields = csv_reader.parseCsvLine(ref line)
+  assert(fields.len() == 4)
+  assert(fields[1] == "")
+  assert(fields[3] == "")
+  var crlf = "a,b\r"
+  var cr = csv_reader.parseCsvLine(ref crlf)
+  assert(cr.len() == 2)
+  assert(cr[1] == "b")
+}
+
+fun test_find_column() -> Unit {
+  var header: List<String> = list("No.", "Time", "Info")
+  var name = "Time"
+  assert(csv_reader.findColumn(ref header, ref name) == 1)
+  var missing = "Missing"
+  assert(csv_reader.findColumn(ref header, ref missing) == -1)
+}
+
+fun test_timestamp_epoch() -> Unit {
+  var text = "2022-08-09 23:30:01.705157"
+  match time_util.parseTimestamp(ref text) {
+    Some(value) -> assertNear(value, 1660087801.705157)
+    None -> panic("timestamp did not parse")
+  }
+  var epoch = "1970-01-01 00:00:00"
+  match time_util.parseTimestamp(ref epoch) {
+    Some(value) -> assert(value == 0.0)
+    None -> panic("epoch timestamp did not parse")
+  }
+  var bad = "not-a-time"
+  match time_util.parseTimestamp(ref bad) {
+    Some(value) -> panic("bad timestamp parsed")
+    None -> assert(true)
+  }
+}

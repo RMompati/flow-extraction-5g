@@ -1,0 +1,463 @@
+module output
+
+import std.fs
+import text_util
+import format_util
+import csv_reader
+import flow
+
+pub class Labels(
+  val appLabel: String,
+  val activity: String,
+  val categoryLabel: String,
+  val sourceFile: String
+) {
+}
+
+fun rawCoreColumns() -> List<String> {
+  return list(
+    "flow_id",
+    "key",
+    "gen",
+    "proto_family",
+    "start_time",
+    "start_epoch",
+    "end_time",
+    "duration_s",
+    "termination_reason",
+    "initiator_ip",
+    "initiator_port",
+    "responder_ip",
+    "responder_port",
+    "packets_fwd",
+    "bytes_fwd",
+    "packets_rev",
+    "bytes_rev",
+    "total_packets",
+    "total_bytes",
+    "quic_cid",
+    "stun_seen",
+    "tcp_syn_seen",
+    "tcp_fin_rst_seen",
+    "tcp_flags_seen",
+    "last_seen",
+    "last_seen_epoch",
+    "prev_epoch",
+    "iat_min",
+    "iat_max",
+    "raknet",
+    "raknet_phase",
+    "raknet_established",
+    "raknet_close_seen",
+    "raknet_msgs",
+    "raknet_unknown_ids",
+    "raknet_fragments_seen",
+    "avg_iat",
+    "std_iat",
+    "min_iat",
+    "max_iat"
+  )
+}
+
+fun aggBaseColumns() -> List<String> {
+  return list(
+    "flow_id",
+    "app_label",
+    "activity",
+    "source_file",
+    "proto_family",
+    "initiator_ip",
+    "responder_ip",
+    "initiator_port",
+    "responder_port",
+    "duration_s",
+    "termination_reason",
+    "total_packets",
+    "total_bytes",
+    "packets_fwd",
+    "packets_rev",
+    "bytes_fwd",
+    "bytes_rev",
+    "pps",
+    "bps",
+    "fwd_bps",
+    "rev_bps",
+    "pkt_ratio",
+    "byte_ratio",
+    "avg_iat",
+    "std_iat",
+    "min_iat",
+    "max_iat",
+    "tcp_syn_seen",
+    "tcp_fin_rst_seen",
+    "stun_seen",
+    "is_single_pkt"
+  )
+}
+
+fun windowPrefix(w: Float) -> String {
+  var index = w as Int
+  return "w" + index + "s_"
+}
+
+fun appendWindowIatColumns(out: mut ref List<String>, timeWindows: ref List<Float>) -> Unit {
+  var i = 0
+  while i < timeWindows.len() {
+    var prefix = windowPrefix(timeWindows[i])
+    out.push(prefix + "avg_iat")
+    out.push(prefix + "std_iat")
+    out.push(prefix + "min_iat")
+    out.push(prefix + "max_iat")
+    i = i + 1
+  }
+}
+
+fun appendWindowFeatureColumns(out: mut ref List<String>, timeWindows: ref List<Float>) -> Unit {
+  var i = 0
+  while i < timeWindows.len() {
+    var prefix = windowPrefix(timeWindows[i])
+    out.push(prefix + "pkts")
+    out.push(prefix + "bps")
+    out.push(prefix + "pps")
+    out.push(prefix + "fwd_bps")
+    out.push(prefix + "rev_bps")
+    out.push(prefix + "pkt_ratio")
+    out.push(prefix + "byte_ratio")
+    i = i + 1
+  }
+}
+
+fun appendHistColumns(out: mut ref List<String>, scope: String, edges: ref List<Int>) -> Unit {
+  var i = 0
+  while i < edges.len() {
+    var label = ""
+    if i < edges.len() - 1 {
+      label = edges[i] + "_" + edges[i + 1]
+    } else {
+      label = edges[i] + "_max"
+    }
+    out.push("hist_" + scope + "_p_" + label)
+    i = i + 1
+  }
+}
+
+fun appendSequenceColumns(out: mut ref List<String>, kind: String, maxLen: Int) -> Unit {
+  var i = 1
+  while i <= maxLen {
+    out.push(kind + i)
+    i = i + 1
+  }
+}
+
+fun rawColumns(timeWindows: ref List<Float>, histEdges: ref List<Int>, seqMaxLen: Int) -> List<String> {
+  var out = rawCoreColumns()
+  appendWindowIatColumns(ref mut out, timeWindows)
+  appendWindowFeatureColumns(ref mut out, timeWindows)
+  appendHistColumns(ref mut out, "all", histEdges)
+  appendHistColumns(ref mut out, "1s", histEdges)
+  appendHistColumns(ref mut out, "5s", histEdges)
+  appendSequenceColumns(ref mut out, "seq_rel_times", seqMaxLen)
+  appendSequenceColumns(ref mut out, "seq_iats", seqMaxLen)
+  appendSequenceColumns(ref mut out, "seq_sizes", seqMaxLen)
+  appendSequenceColumns(ref mut out, "seq_directions", seqMaxLen)
+  out.push("app_label")
+  out.push("activity")
+  out.push("category_label")
+  out.push("source_file")
+  return out
+}
+
+fun aggColumns(rawCols: ref List<String>, baseCols: ref List<String>) -> List<String> {
+  var dynamic: List<String> = list()
+  var i = 0
+  while i < rawCols.len() {
+    if !text_util.listContains(baseCols, rawCols[i]) {
+      dynamic.push(rawCols[i].clone())
+    }
+    i = i + 1
+  }
+  dynamic.sort()
+  var result: List<String> = list()
+  i = 0
+  while i < baseCols.len() {
+    result.push(baseCols[i].clone())
+    i = i + 1
+  }
+  i = 0
+  while i < dynamic.len() {
+    result.push(dynamic[i].clone())
+    i = i + 1
+  }
+  return result
+}
+
+fun pushHistProportions(out: mut ref List<String>, counts: ref List<Int>) -> Unit {
+  var total = 0
+  var i = 0
+  while i < counts.len() {
+    total = total + counts[i]
+    i = i + 1
+  }
+  i = 0
+  while i < counts.len() {
+    var value = 0.0
+    if total > 0 {
+      value = counts[i].toFloat() / total.toFloat()
+    }
+    out.push(format_util.floatText(value))
+    i = i + 1
+  }
+}
+
+fun pushSequenceValues(out: mut ref List<String>, values: ref List<Float>, maxLen: Int) -> Unit {
+  var i = 1
+  while i <= maxLen {
+    var value = 0.0
+    if i <= values.len() {
+      value = values[i - 1]
+    }
+    out.push(format_util.floatText(value))
+    i = i + 1
+  }
+}
+
+fun rawValues(
+  f: ref flow.Flow,
+  labels: ref Labels,
+  timeWindows: ref List<Float>,
+  histEdges: ref List<Int>,
+  seqMaxLen: Int
+) -> List<String> {
+  var out: List<String> = list()
+  out.push(format_util.intText(f.flowId))
+  out.push(f.key.clone())
+  out.push(format_util.intText(f.gen))
+  out.push(f.protoFamily.clone())
+  out.push(f.startRaw.clone())
+  out.push(format_util.floatText(f.startEpoch))
+  out.push(f.endRaw.clone())
+  out.push(format_util.floatText(f.duration))
+  out.push(f.terminationReason.clone())
+  out.push(f.initiatorIp.clone())
+  out.push(format_util.intText(f.initiatorPort))
+  out.push(f.responderIp.clone())
+  out.push(format_util.intText(f.responderPort))
+  out.push(format_util.intText(f.packetsFwd))
+  out.push(format_util.intText(f.bytesFwd))
+  out.push(format_util.intText(f.packetsRev))
+  out.push(format_util.intText(f.bytesRev))
+  out.push(format_util.intText(f.totalPackets))
+  out.push(format_util.intText(f.totalBytes))
+  if f.quicCid.len() == 0 {
+    out.push("0.0")
+  } else {
+    out.push(f.quicCid.clone())
+  }
+  out.push(format_util.boolText(f.stunSeen))
+  out.push(format_util.boolText(f.tcpSynSeen))
+  out.push(format_util.boolText(f.tcpFinRstSeen))
+  out.push(f.tcpFlagsSeenCsv.clone())
+  out.push(f.lastSeenRaw.clone())
+  out.push(format_util.floatText(f.lastSeenEpoch))
+  if f.totalPackets > 0 {
+    out.push(format_util.floatText(f.lastSeenEpoch))
+  } else {
+    out.push("0.0")
+  }
+  out.push(format_util.floatText(f.iat.minIat()))
+  out.push(format_util.floatText(f.iat.maxIat()))
+  out.push(format_util.boolText(f.raknet))
+  if f.raknetPhase.len() == 0 {
+    out.push("0.0")
+  } else {
+    out.push(f.raknetPhase.clone())
+  }
+  out.push(format_util.boolText(f.raknetEstablished))
+  out.push(format_util.boolText(f.raknetCloseSeen))
+  out.push(f.raknetMsgsCsv.clone())
+  out.push(f.raknetUnknownIdsCsv.clone())
+  out.push(format_util.intText(f.raknetFragmentsSeen))
+  out.push(format_util.floatText(f.iat.average()))
+  out.push(format_util.floatText(f.iat.stdDev()))
+  out.push(format_util.floatText(f.iat.minIat()))
+  out.push(format_util.floatText(f.iat.maxIat()))
+  var w = 0
+  while w < timeWindows.len() {
+    out.push(format_util.floatText(f.windows[w].iat.average()))
+    out.push(format_util.floatText(f.windows[w].iat.stdDev()))
+    out.push(format_util.floatText(f.windows[w].iat.minIat()))
+    out.push(format_util.floatText(f.windows[w].iat.maxIat()))
+    w = w + 1
+  }
+  w = 0
+  while w < timeWindows.len() {
+    var win = timeWindows[w]
+    var eff = win
+    if f.duration < eff {
+      eff = f.duration
+    }
+    if eff <= 0.0 {
+      eff = 0.001
+    }
+    var pkts = f.windows[w].pkts
+    var fpk = f.windows[w].pktsFwd
+    var rpk = f.windows[w].pktsRev
+    var bf = f.windows[w].bytesFwd
+    var br = f.windows[w].bytesRev
+    var totalBytesWindow = bf + br
+    out.push(format_util.floatText(pkts.toFloat()))
+    out.push(format_util.floatText(totalBytesWindow.toFloat() * 8.0 / eff))
+    out.push(format_util.floatText(pkts.toFloat() / eff))
+    out.push(format_util.floatText(bf.toFloat() * 8.0 / eff))
+    out.push(format_util.floatText(br.toFloat() * 8.0 / eff))
+    var pktRatio = 1000000000.0
+    if rpk != 0 {
+      pktRatio = fpk.toFloat() / rpk.toFloat()
+    }
+    out.push(format_util.floatText(pktRatio))
+    var byteRatio = 1000000000.0
+    if br != 0 {
+      byteRatio = bf.toFloat() / br.toFloat()
+    }
+    out.push(format_util.floatText(byteRatio))
+    w = w + 1
+  }
+  pushHistProportions(ref mut out, ref f.histAll)
+  pushHistProportions(ref mut out, ref f.hist1s)
+  pushHistProportions(ref mut out, ref f.hist5s)
+  pushSequenceValues(ref mut out, ref f.seqRel, seqMaxLen)
+  pushSequenceValues(ref mut out, ref f.seqIats, seqMaxLen)
+  pushSequenceValues(ref mut out, ref f.seqSizes, seqMaxLen)
+  pushSequenceValues(ref mut out, ref f.seqDirs, seqMaxLen)
+  out.push(f.appLabel.clone())
+  out.push(labels.activity.clone())
+  out.push(labels.categoryLabel.clone())
+  out.push(labels.sourceFile.clone())
+  return out
+}
+
+fun pushAggBaseValues(out: mut ref List<String>, f: ref flow.Flow, labels: ref Labels) -> Unit {
+  out.push(format_util.intText(f.flowId))
+  out.push(f.appLabel.clone())
+  out.push(labels.activity.clone())
+  out.push(labels.sourceFile.clone())
+  out.push(f.protoFamily.clone())
+  out.push(f.initiatorIp.clone())
+  out.push(f.responderIp.clone())
+  out.push(format_util.intText(f.initiatorPort))
+  out.push(format_util.intText(f.responderPort))
+  out.push(format_util.floatText(f.duration))
+  out.push(f.terminationReason.clone())
+  out.push(format_util.intText(f.totalPackets))
+  out.push(format_util.intText(f.totalBytes))
+  out.push(format_util.intText(f.packetsFwd))
+  out.push(format_util.intText(f.packetsRev))
+  out.push(format_util.intText(f.bytesFwd))
+  out.push(format_util.intText(f.bytesRev))
+  var safeDur = f.duration
+  if safeDur <= 0.0 {
+    safeDur = 0.001
+  }
+  out.push(format_util.floatText(f.totalPackets.toFloat() / safeDur))
+  out.push(format_util.floatText(f.totalBytes.toFloat() * 8.0 / safeDur))
+  out.push(format_util.floatText(f.bytesFwd.toFloat() * 8.0 / safeDur))
+  out.push(format_util.floatText(f.bytesRev.toFloat() * 8.0 / safeDur))
+  var pktRatio = 1000000000.0
+  if f.packetsRev != 0 {
+    pktRatio = f.packetsFwd.toFloat() / f.packetsRev.toFloat()
+  }
+  out.push(format_util.floatText(pktRatio))
+  var byteRatio = 1000000000.0
+  if f.bytesRev != 0 {
+    byteRatio = f.bytesFwd.toFloat() / f.bytesRev.toFloat()
+  }
+  out.push(format_util.floatText(byteRatio))
+  out.push(format_util.floatText(f.iat.average()))
+  out.push(format_util.floatText(f.iat.stdDev()))
+  out.push(format_util.floatText(f.iat.minIat()))
+  out.push(format_util.floatText(f.iat.maxIat()))
+  out.push(format_util.boolText(f.tcpSynSeen))
+  out.push(format_util.boolText(f.tcpFinRstSeen))
+  out.push(format_util.boolText(f.stunSeen))
+  out.push(format_util.boolText(f.totalPackets == 1))
+}
+
+fun aggValues(
+  f: ref flow.Flow,
+  labels: ref Labels,
+  aggCols: ref List<String>,
+  rawIndex: ref Map<String, Int>,
+  rawRow: ref List<String>,
+  baseCount: Int
+) -> List<String> {
+  var out: List<String> = list()
+  pushAggBaseValues(ref mut out, f, labels)
+  var j = baseCount
+  while j < aggCols.len() {
+    var name = aggCols[j]
+    if name == "key" {
+      out.push("0.0")
+    } else if name == "start_time" {
+      out.push(format_util.intText(f.startNs))
+    } else if name == "end_time" {
+      out.push(format_util.intText(f.endNs))
+    } else if name == "last_seen" {
+      out.push(format_util.intText(f.lastSeenNs))
+    } else {
+      var position = rawIndex.get(name)
+      if position.isNone() {
+        out.push("")
+      } else {
+        var idx = position.unwrap()
+        if name == "quic_cid" || name == "raknet_phase" {
+          out.push(format_util.numericCoercion(rawRow[idx]))
+        } else {
+          out.push(rawRow[idx].clone())
+        }
+      }
+    }
+    j = j + 1
+  }
+  return out
+}
+
+pub fun writeOutputs(
+  rawPath: String,
+  aggPath: String,
+  flows: ref List<flow.Flow>,
+  finished: ref List<Int>,
+  labels: ref Labels,
+  timeWindows: ref List<Float>,
+  histEdges: ref List<Int>,
+  seqMaxLen: Int
+) -> Result<Unit, Int> {
+  var rawCols = rawColumns(timeWindows, histEdges, seqMaxLen)
+  var baseCols = aggBaseColumns()
+  var baseCount = baseCols.len()
+  var aggCols = aggColumns(ref rawCols, ref baseCols)
+  var rawIndex: Map<String, Int> = Map()
+  var i = 0
+  while i < rawCols.len() {
+    rawIndex.insert(rawCols[i].clone(), i)
+    i = i + 1
+  }
+  var rawFile = fs.openWrite(rawPath)?
+  var aggFile = fs.openWrite(aggPath)?
+  var rawHeader = csv_reader.joinCsv(ref rawCols) + "\n"
+  rawFile.write(ref rawHeader)?
+  var aggHeader = csv_reader.joinCsv(ref aggCols) + "\n"
+  aggFile.write(ref aggHeader)?
+  i = 0
+  while i < finished.len() {
+    var fidx = finished[i]
+    var rawRow = rawValues(flows[fidx], labels, timeWindows, histEdges, seqMaxLen)
+    var rawLine = csv_reader.joinCsv(ref rawRow) + "\n"
+    rawFile.write(ref rawLine)?
+    var aggRow = aggValues(flows[fidx], labels, ref aggCols, ref rawIndex, ref rawRow, baseCount)
+    var aggLine = csv_reader.joinCsv(ref aggRow) + "\n"
+    aggFile.write(ref aggLine)?
+    i = i + 1
+  }
+  rawFile.close()?
+  return aggFile.close()
+}

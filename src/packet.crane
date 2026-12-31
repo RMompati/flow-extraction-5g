@@ -1,0 +1,193 @@
+module packet
+
+import std.string
+import text_util
+import raknet
+
+pub class PacketInfo(
+  var tcpFlags: List<String>,
+  var srcPort: Int = -1,
+  var dstPort: Int = -1,
+  var quicCid: String = "",
+  var isStun: Bool = false,
+  var isRaknet: Bool = false,
+  var raknetMsg: String = "",
+  var raknetMsgId: Int = -1,
+  var raknetUnknownId: String = "",
+  var raknetPhase: String = "",
+  var raknetEstablish: Bool = false,
+  var raknetClose: Bool = false,
+  var raknetFragment: Bool = false
+) {
+}
+
+fun parseQuicCid(info: ref String) -> String {
+  var dcid = "DCID"
+  var scid = "SCID"
+  var cid = "CID"
+  var pos = 0
+  while pos < info.len() {
+    var tokenLen = 0
+    if text_util.matchLiteralAt(info, pos, ref dcid) {
+      tokenLen = 4
+    } else if text_util.matchLiteralAt(info, pos, ref scid) {
+      tokenLen = 4
+    } else if text_util.matchLiteralAt(info, pos, ref cid) {
+      tokenLen = 3
+    }
+    if tokenLen > 0 {
+      var beforeOk = pos == 0 || !text_util.isWordByte(info[pos - 1])
+      var afterToken = pos + tokenLen
+      var afterOk = afterToken >= info.len() || !text_util.isWordByte(info[afterToken])
+      if beforeOk && afterOk {
+        var p = afterToken
+        while p < info.len() && text_util.isSpaceByte(info[p]) {
+          p = p + 1
+        }
+        if p < info.len() && (info[p] == 58 || info[p] == 61) {
+          p = p + 1
+          while p < info.len() && text_util.isSpaceByte(info[p]) {
+            p = p + 1
+          }
+          if p + 1 < info.len() && info[p] == 48 && info[p + 1] == 120 {
+            p = p + 2
+          }
+          var hexStart = p
+          while p < info.len() && text_util.hexDigitValue(info[p]) >= 0 {
+            p = p + 1
+          }
+          if p > hexStart {
+            var boundaryOk = p >= info.len() || !text_util.isWordByte(info[p])
+            if boundaryOk {
+              return info[hexStart..p]
+            }
+          }
+        }
+      }
+    }
+    pos = pos + 1
+  }
+  return ""
+}
+
+pub fun parseInfo(info: ref String, tables: ref raknet.RaknetTables) -> PacketInfo {
+  var srcPort = -1
+  var dstPort = -1
+  var flags: List<String> = list()
+  var quicCid = ""
+  var isStun = false
+  var isRaknet = false
+  var raknetMsg = ""
+  var raknetMsgId = -1
+  var raknetUnknownId = ""
+  var raknetPhase = ""
+  var raknetEstablish = false
+  var raknetClose = false
+  var raknetFragment = false
+
+  // Ports: first "digits > digits" match, mirroring (\d+)\s*>\s*(\d+).
+  var pos = 0
+  var portsFound = false
+  while pos < info.len() && !portsFound {
+    if info[pos] == 62 {
+      var j = pos - 1
+      while j >= 0 && text_util.isSpaceByte(info[j]) {
+        j = j - 1
+      }
+      if j >= 0 && text_util.isDigitByte(info[j]) {
+        var srcEnd = j
+        while j >= 0 && text_util.isDigitByte(info[j]) {
+          j = j - 1
+        }
+        var srcStart = j + 1
+        var k = pos + 1
+        while k < info.len() && text_util.isSpaceByte(info[k]) {
+          k = k + 1
+        }
+        if k < info.len() && text_util.isDigitByte(info[k]) {
+          var dstStart = k
+          while k < info.len() && text_util.isDigitByte(info[k]) {
+            k = k + 1
+          }
+          var dstEnd = k
+          var srcText = info[srcStart..srcEnd + 1]
+          var dstText = info[dstStart..dstEnd]
+          var srcOpt = string.toInt(ref srcText)
+          var dstOpt = string.toInt(ref dstText)
+          if srcOpt.isSome() && dstOpt.isSome() {
+            srcPort = srcOpt.unwrap()
+            dstPort = dstOpt.unwrap()
+            portsFound = true
+          }
+        }
+      }
+    }
+    pos = pos + 1
+  }
+
+  // TCP flags: the first "[...]" group, split on commas, uppercased.
+  var lb = "["
+  var rb = "]"
+  var searchStart = 0
+  var flagsParsed = false
+  while !flagsParsed {
+    var openOpt = info.indexOfFrom(ref lb, searchStart)
+    if openOpt.isNone() {
+      break
+    }
+    var openAt = openOpt.unwrap()
+    var closeOpt = info.indexOfFrom(ref rb, openAt + 1)
+    if closeOpt.isNone() {
+      break
+    }
+    var close = closeOpt.unwrap()
+    if close > openAt + 1 {
+      var start = openAt + 1
+      var i = openAt + 1
+      while i <= close {
+        if i == close || info[i] == 44 {
+          var left = start
+          var right = i
+          while left < right && text_util.isSpaceByte(info[left]) {
+            left = left + 1
+          }
+          while right > left && text_util.isSpaceByte(info[right - 1]) {
+            right = right - 1
+          }
+          var token = info[left..right].toUpper()
+          if !text_util.listContains(ref flags, ref token) {
+            flags.push(token)
+          }
+          start = i + 1
+        }
+        i = i + 1
+      }
+      flagsParsed = true
+    } else {
+      searchStart = openAt + 1
+    }
+  }
+
+  quicCid = parseQuicCid(info)
+  var stunWord = "stun"
+  isStun = text_util.containsWord(info, ref stunWord)
+
+  if string.contains(info, ref tables.guardHash) || string.contains(info, ref tables.guardConnection) || string.contains(info, ref tables.guardUnconnected) || string.contains(info, ref tables.guardConnected) || string.contains(info, ref tables.guardUnknown) {
+    var r = raknet.parseRaknet(info, tables)
+    if r.isRaknet {
+      isRaknet = true
+      raknetMsg = r.msgName
+      raknetMsgId = r.msgId
+      var idValue = r.msgId
+      if idValue >= 0 && !tables.idNames.contains(ref idValue) {
+        raknetUnknownId = "0x" + string.toHex(idValue, 2)
+      }
+      raknetPhase = r.phase
+      raknetEstablish = r.establish
+      raknetClose = r.close
+      raknetFragment = r.fragment
+    }
+  }
+
+  return PacketInfo(flags, srcPort, dstPort, quicCid, isStun, isRaknet, raknetMsg, raknetMsgId, raknetUnknownId, raknetPhase, raknetEstablish, raknetClose, raknetFragment)
+}

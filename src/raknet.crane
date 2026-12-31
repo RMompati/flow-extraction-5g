@@ -1,0 +1,319 @@
+module raknet
+
+import std.string
+import text_util
+
+pub class RaknetTables(
+  var knownNeedles: List<String>,
+  var knownCanons: List<String>,
+  var idNames: Map<Int, String>,
+  var handshakeNames: List<String>,
+  var establishNames: List<String>,
+  var closeNames: List<String>,
+  var guardHash: String,
+  var guardConnection: String,
+  var guardUnconnected: String,
+  var guardConnected: String,
+  var guardUnknown: String
+) {
+}
+
+pub class RaknetResult(
+  var isRaknet: Bool = false,
+  var msgName: String = "",
+  var msgId: Int = -1,
+  var phase: String = "",
+  var establish: Bool = false,
+  var close: Bool = false,
+  var fragment: Bool = false
+) {
+}
+
+// Build the RakNet lookup tables. The order of `knownNeedles` is significant:
+// the reference checks them in insertion order and stops at the first match,
+// so a shorter name can shadow a longer one.
+pub fun makeTables() -> RaknetTables {
+  var needles: List<String> = list(
+    "unconnected ping",
+    "unconnected ping open connections",
+    "unconnected pong",
+    "open connection request 1",
+    "open connection reply 1",
+    "open connection request 2",
+    "open connection reply 2",
+    "connection request",
+    "connection request accepted",
+    "new incoming connection",
+    "connected ping",
+    "connected pong",
+    "already connected",
+    "no free incoming connections",
+    "ip recently connected",
+    "connection banned",
+    "incompatible protocol version",
+    "out of band internal",
+    "connection attempt failed",
+    "disconnection notification",
+    "connection lost"
+  )
+  var canons: List<String> = list(
+    "ID_UNCONNECTED_PING",
+    "ID_UNCONNECTED_PING_OPEN_CONNECTIONS",
+    "ID_UNCONNECTED_PONG",
+    "ID_OPEN_CONNECTION_REQUEST_1",
+    "ID_OPEN_CONNECTION_REPLY_1",
+    "ID_OPEN_CONNECTION_REQUEST_2",
+    "ID_OPEN_CONNECTION_REPLY_2",
+    "ID_CONNECTION_REQUEST",
+    "ID_CONNECTION_REQUEST_ACCEPTED",
+    "ID_NEW_INCOMING_CONNECTION",
+    "ID_CONNECTED_PING",
+    "ID_CONNECTED_PONG",
+    "ID_ALREADY_CONNECTED",
+    "ID_NO_FREE_INCOMING_CONNECTIONS",
+    "ID_IP_RECENTLY_CONNECTED",
+    "ID_CONNECTION_BANNED",
+    "ID_INCOMPATIBLE_PROTOCOL_VERSION",
+    "ID_OUT_OF_BAND_INTERNAL",
+    "ID_CONNECTION_ATTEMPT_FAILED",
+    "ID_DISCONNECTION_NOTIFICATION",
+    "ID_CONNECTION_LOST"
+  )
+  var idNames: Map<Int, String> = Map()
+  idNames.insert(0, "ID_CONNECTED_PING")
+  idNames.insert(1, "ID_UNCONNECTED_PING")
+  idNames.insert(2, "ID_UNCONNECTED_PING_OPEN_CONNECTIONS")
+  idNames.insert(3, "ID_CONNECTED_PONG")
+  idNames.insert(4, "ID_DETECT_LOST_CONNECTIONS")
+  idNames.insert(5, "ID_OPEN_CONNECTION_REQUEST_1")
+  idNames.insert(6, "ID_OPEN_CONNECTION_REPLY_1")
+  idNames.insert(7, "ID_OPEN_CONNECTION_REQUEST_2")
+  idNames.insert(8, "ID_OPEN_CONNECTION_REPLY_2")
+  idNames.insert(9, "ID_CONNECTION_REQUEST")
+  idNames.insert(16, "ID_CONNECTION_REQUEST_ACCEPTED")
+  idNames.insert(17, "ID_CONNECTION_ATTEMPT_FAILED")
+  idNames.insert(18, "ID_ALREADY_CONNECTED")
+  idNames.insert(19, "ID_NEW_INCOMING_CONNECTION")
+  idNames.insert(20, "ID_NO_FREE_INCOMING_CONNECTIONS")
+  idNames.insert(21, "ID_DISCONNECTION_NOTIFICATION")
+  idNames.insert(22, "ID_CONNECTION_LOST")
+  idNames.insert(23, "ID_CONNECTION_BANNED")
+  idNames.insert(25, "ID_INCOMPATIBLE_PROTOCOL_VERSION")
+  idNames.insert(26, "ID_IP_RECENTLY_CONNECTED")
+  idNames.insert(28, "ID_UNCONNECTED_PONG")
+  idNames.insert(29, "ID_ADVERTISE_SYSTEM")
+  idNames.insert(73, "ID_RPC_REMOTE_ERROR")
+  idNames.insert(74, "ID_RPC_PLUGIN")
+  idNames.insert(87, "ID_FCM2_VERIFIED_JOIN_START")
+  idNames.insert(88, "ID_FCM2_VERIFIED_JOIN_CAPABLE")
+  idNames.insert(89, "ID_FCM2_VERIFIED_JOIN_FAILED")
+  idNames.insert(90, "ID_FCM2_VERIFIED_JOIN_ACCEPTED")
+  idNames.insert(91, "ID_FCM2_VERIFIED_JOIN_REJECTED")
+  idNames.insert(96, "ID_NAT_TYPE_DETECTION_REQUEST")
+  idNames.insert(97, "ID_NAT_TYPE_DETECTION_RESULT")
+  idNames.insert(122, "ID_LIB_VOICE")
+  idNames.insert(123, "ID_RELAY_PLUGIN")
+  idNames.insert(128, "ID_RESERVED4")
+  idNames.insert(134, "ID_USER_PACKET_ENUM")
+  idNames.insert(160, "ID_NACK")
+  idNames.insert(192, "ID_ACK")
+  var handshake: List<String> = list(
+    "ID_UNCONNECTED_PING",
+    "ID_UNCONNECTED_PING_OPEN_CONNECTIONS",
+    "ID_UNCONNECTED_PONG",
+    "ID_OPEN_CONNECTION_REQUEST_1",
+    "ID_OPEN_CONNECTION_REPLY_1",
+    "ID_OPEN_CONNECTION_REQUEST_2",
+    "ID_OPEN_CONNECTION_REPLY_2",
+    "ID_CONNECTION_REQUEST",
+    "ID_INCOMPATIBLE_PROTOCOL_VERSION"
+  )
+  var establish: List<String> = list(
+    "ID_NEW_INCOMING_CONNECTION",
+    "ID_CONNECTION_REQUEST_ACCEPTED"
+  )
+  var closeNames: List<String> = list(
+    "ID_DISCONNECTION_NOTIFICATION",
+    "ID_CONNECTION_LOST",
+    "ID_CONNECTION_BANNED"
+  )
+  return RaknetTables(
+    needles,
+    canons,
+    idNames,
+    handshake,
+    establish,
+    closeNames,
+    "#",
+    "Connection",
+    "Unconnected",
+    "Connected",
+    "Unknown message ID"
+  )
+}
+
+// The reference uses `\b` word boundaries for this check; the ASCII fold is
+// sufficient for the Wireshark Info strings in these datasets.
+fun containsFragment(info: ref String) -> Bool {
+  var marker = "Message fragment"
+  var pos = 0
+  while pos < info.len() {
+    if info[pos] == 123 {
+      var p = pos + 1
+      while p < info.len() && text_util.isSpaceByte(info[p]) {
+        p = p + 1
+      }
+      var k = 0
+      while k < marker.len() && p + k < info.len() && info[p + k] == marker[k] {
+        k = k + 1
+      }
+      if k == marker.len() {
+        p = p + marker.len()
+        var ws = 0
+        while p < info.len() && text_util.isSpaceByte(info[p]) {
+          p = p + 1
+          ws = ws + 1
+        }
+        if ws > 0 {
+          var digitsStart = p
+          while p < info.len() && text_util.isDigitByte(info[p]) {
+            p = p + 1
+          }
+          if p > digitsStart && p < info.len() && info[p] == 47 {
+            p = p + 1
+            var secondStart = p
+            while p < info.len() && text_util.isDigitByte(info[p]) {
+              p = p + 1
+            }
+            if p > secondStart {
+              while p < info.len() && text_util.isSpaceByte(info[p]) {
+                p = p + 1
+              }
+              if p < info.len() && info[p] == 125 {
+                return true
+              }
+            }
+          }
+        }
+      }
+    }
+    pos = pos + 1
+  }
+  return false
+}
+
+// Mirrors the reference phase rules. Detection through a known text name and
+// detection through an ID map follow slightly different fallback rules.
+fun applyNamePhase(out: mut ref RaknetResult, name: ref String, tables: ref RaknetTables, fromId: Bool, id: Int) -> Unit {
+  if text_util.listContains(ref tables.handshakeNames, name) {
+    out.phase = "handshake"
+  } else if text_util.listContains(ref tables.establishNames, name) {
+    out.phase = "connected"
+    out.establish = true
+  } else if text_util.listContains(ref tables.closeNames, name) {
+    out.phase = "close"
+    out.close = true
+  } else if fromId {
+    if id >= 128 {
+      out.phase = "user"
+    } else {
+      out.phase = "system"
+    }
+  } else {
+    var connectedPrefix = "ID_CONNECTED_"
+    if name.startsWith(ref connectedPrefix) {
+      out.phase = "connected"
+    } else {
+      out.phase = "system"
+    }
+  }
+}
+
+pub fun parseRaknet(info: ref String, tables: ref RaknetTables) -> RaknetResult {
+  var out = RaknetResult()
+  if info.len() == 0 {
+    return out
+  }
+  var lower = info.toLower()
+  var i = 0
+  while i < tables.knownNeedles.len() {
+    if string.contains(ref lower, tables.knownNeedles[i]) {
+      out.isRaknet = true
+      var canon = tables.knownCanons[i].clone()
+      applyNamePhase(ref mut out, ref canon, tables, false, -1)
+      out.msgName = canon
+      break
+    }
+    i = i + 1
+  }
+  var prefix = "Unknown message ID:"
+  var searchFrom = 0
+  var foundId = -1
+  var searching = true
+  while searching {
+    var foundOpt = info.indexOfFrom(ref prefix, searchFrom)
+    if foundOpt.isNone() {
+      searching = false
+    } else {
+      var found = foundOpt.unwrap()
+      var p = found + prefix.len()
+      while p < info.len() && text_util.isSpaceByte(info[p]) {
+        p = p + 1
+      }
+      if p + 1 < info.len() && info[p] == 48 && info[p + 1] == 120 {
+        p = p + 2
+        var hexStart = p
+        while p < info.len() && text_util.hexDigitValue(info[p]) >= 0 {
+          p = p + 1
+        }
+        if p > hexStart {
+          var hexText = info[hexStart..p]
+          var parsedHex = string.fromHex(ref hexText)
+          if parsedHex.isSome() {
+            foundId = parsedHex.unwrap()
+            searching = false
+          } else {
+            searchFrom = found + 1
+          }
+        } else {
+          searchFrom = found + 1
+        }
+      } else {
+        searchFrom = found + 1
+      }
+    }
+  }
+  if foundId >= 0 {
+    out.isRaknet = true
+    out.msgId = foundId
+    var mapped = match tables.idNames.getRef(ref foundId) {
+      Some(nameRef) -> nameRef.clone()
+      None -> ""
+    }
+    if mapped != "" {
+      applyNamePhase(ref mut out, ref mapped, tables, true, foundId)
+      out.msgName = mapped
+    } else {
+      out.msgName = "UNKNOWN_0x" + string.toHex(foundId, 2)
+      if foundId >= 128 {
+        out.phase = "user"
+      } else {
+        out.phase = "system"
+      }
+    }
+  }
+  if containsFragment(info) {
+    out.fragment = true
+  }
+  if out.isRaknet {
+    return out
+  }
+  var trimmed = lower.trim()
+  var hash = "#"
+  var phrase = "message id"
+  if trimmed.startsWith(ref hash) && string.contains(ref lower, ref phrase) {
+    out.isRaknet = true
+    out.phase = "system"
+  }
+  return out
+}

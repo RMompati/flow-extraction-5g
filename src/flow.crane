@@ -1,0 +1,716 @@
+module flow
+
+import std.math
+import text_util
+import packet
+
+pub class IatAcc(
+  var prev: Float = 0.0,
+  var hasPrev: Bool = false,
+  var count: Int = 0,
+  var sum: Float = 0.0,
+  var sumsq: Float = 0.0,
+  var minValue: Float = 0.0,
+  var maxValue: Float = 0.0,
+  var hasMin: Bool = false
+) {
+  fun add(ts: Float) mut -> Float {
+    var dt = 0.0
+    if hasPrev {
+      dt = ts - prev
+      if dt < 0.0 {
+        dt = 0.0
+      }
+      count = count + 1
+      sum = sum + dt
+      sumsq = sumsq + dt * dt
+      if !hasMin || dt < minValue {
+        minValue = dt
+        hasMin = true
+      }
+      if dt > maxValue {
+        maxValue = dt
+      }
+    }
+    prev = ts
+    hasPrev = true
+    return dt
+  }
+
+  fun average() -> Float {
+    if count > 0 {
+      return sum / count.toFloat()
+    }
+    return 0.0
+  }
+
+  fun stdDev() -> Float {
+    if count > 0 {
+      var mean = this.average()
+      var variance = sumsq / count.toFloat() - mean * mean
+      if variance < 0.0 {
+        variance = 0.0
+      }
+      return math.sqrt(variance)
+    }
+    return 0.0
+  }
+
+  fun minIat() -> Float {
+    if hasMin {
+      return minValue
+    }
+    return 0.0
+  }
+
+  fun maxIat() -> Float {
+    return maxValue
+  }
+}
+
+pub class WindowAcc(
+  var iat: IatAcc,
+  var pkts: Int = 0,
+  var pktsFwd: Int = 0,
+  var pktsRev: Int = 0,
+  var bytesFwd: Int = 0,
+  var bytesRev: Int = 0
+) {
+  fun recordCounts(forward: Bool, length: Int) mut -> Unit {
+    pkts = pkts + 1
+    if forward {
+      pktsFwd = pktsFwd + 1
+      bytesFwd = bytesFwd + length
+    } else {
+      pktsRev = pktsRev + 1
+      bytesRev = bytesRev + length
+    }
+  }
+
+  fun record(ts: Float, forward: Bool, length: Int) mut -> Unit {
+    this.recordCounts(forward, length)
+    var dt = iat.add(ts)
+  }
+}
+
+pub class Flow(
+  var key: String,
+  var flowId: Int,
+  var protoFamily: String,
+  var startEpoch: Float,
+  var startNs: Int,
+  var startRaw: String,
+  var initiatorIp: String,
+  var initiatorPort: Int,
+  var responderIp: String,
+  var responderPort: Int,
+  var quicCid: String,
+  var raknet: Bool,
+  var raknetPhase: String,
+  var raknetEstablished: Bool,
+  var timeoutIdle: Int,
+  var timeoutActive: Int,
+  var tcpFlags: List<String>,
+  var raknetMsgs: List<String>,
+  var raknetUnknownIds: List<String>,
+  var windows: List<WindowAcc>,
+  var iat: IatAcc,
+  var histAll: List<Int>,
+  var hist1s: List<Int>,
+  var hist5s: List<Int>,
+  var seqRel: List<Float>,
+  var seqIats: List<Float>,
+  var seqSizes: List<Float>,
+  var seqDirs: List<Float>,
+  var lastSeenEpoch: Float,
+  var lastSeenNs: Int,
+  var lastSeenRaw: String,
+  var gen: Int = 0,
+  var terminationReason: String = "",
+  var endRaw: String = "",
+  var endNs: Int = 0,
+  var duration: Float = 0.0,
+  var packetsFwd: Int = 0,
+  var bytesFwd: Int = 0,
+  var packetsRev: Int = 0,
+  var bytesRev: Int = 0,
+  var totalPackets: Int = 0,
+  var totalBytes: Int = 0,
+  var stunSeen: Bool = false,
+  var tcpSynSeen: Bool = false,
+  var tcpFinRstSeen: Bool = false,
+  var raknetCloseSeen: Bool = false,
+  var raknetFragmentsSeen: Int = 0,
+  var tcpFlagsSeenCsv: String = "",
+  var raknetMsgsCsv: String = "",
+  var raknetUnknownIdsCsv: String = "",
+  var appLabel: String = "",
+  var closed: Bool = false
+) {
+  fun recordPacket(
+    info: ref packet.PacketInfo,
+    sip: ref String,
+    tsEpoch: Float,
+    tsRaw: ref String,
+    tsNs: Int,
+    length: Int,
+    windowsCfg: ref List<Float>,
+    histEdges: ref List<Int>,
+    seqMaxLen: Int
+  ) mut -> Bool {
+    var dt = iat.add(tsEpoch)
+    var forward = false
+    if sip == initiatorIp {
+      forward = true
+      packetsFwd = packetsFwd + 1
+      bytesFwd = bytesFwd + length
+    } else {
+      packetsRev = packetsRev + 1
+      bytesRev = bytesRev + length
+    }
+    totalPackets = totalPackets + 1
+    totalBytes = totalBytes + length
+    lastSeenEpoch = tsEpoch
+    lastSeenNs = tsNs
+    lastSeenRaw = tsRaw.clone()
+    if info.isStun {
+      stunSeen = true
+    }
+    var syn = "SYN"
+    if text_util.listContains(ref info.tcpFlags, ref syn) {
+      tcpSynSeen = true
+    }
+    var fin = "FIN"
+    var rst = "RST"
+    var finOrRst = text_util.listContains(ref info.tcpFlags, ref fin) || text_util.listContains(ref info.tcpFlags, ref rst)
+    var fi = 0
+    while fi < info.tcpFlags.len() {
+      var flag = info.tcpFlags[fi].clone()
+      if !text_util.listContains(ref this.tcpFlags, ref flag) {
+        tcpFlags.push(flag)
+      }
+      fi = fi + 1
+    }
+    if finOrRst {
+      tcpFinRstSeen = true
+    }
+    var raknetPendingClose = false
+    if info.isRaknet {
+      protoFamily = "RAKNET"
+      if info.raknetMsg != "" {
+        var msg = info.raknetMsg.clone()
+        if !text_util.listContains(ref this.raknetMsgs, ref msg) {
+          raknetMsgs.push(msg)
+        }
+      }
+      if info.raknetUnknownId != "" {
+        var unknownId = info.raknetUnknownId.clone()
+        if !text_util.listContains(ref this.raknetUnknownIds, ref unknownId) {
+          raknetUnknownIds.push(unknownId)
+        }
+      }
+      if info.raknetPhase != "" && raknetPhase != "connected" {
+        raknetPhase = info.raknetPhase.clone()
+      }
+      if info.raknetEstablish {
+        raknetEstablished = true
+        raknetPhase = "connected"
+      }
+      if info.raknetClose {
+        raknetCloseSeen = true
+        raknetPendingClose = true
+      }
+      if info.raknetFragment {
+        raknetFragmentsSeen = raknetFragmentsSeen + 1
+      }
+    }
+    var tRel = tsEpoch - startEpoch
+    var w = 0
+    while w < windowsCfg.len() {
+      if tRel <= windowsCfg[w] {
+        if raknetPendingClose {
+          windows[w].recordCounts(forward, length)
+        } else {
+          windows[w].record(tsEpoch, forward, length)
+        }
+        w = w + 1
+      } else {
+        break
+      }
+    }
+    var bidx = histBinIndex(length, histEdges)
+    histAll[bidx] = histAll[bidx] + 1
+    if tRel <= 1.0 {
+      hist1s[bidx] = hist1s[bidx] + 1
+    }
+    if tRel <= 5.0 {
+      hist5s[bidx] = hist5s[bidx] + 1
+    }
+    if !raknetPendingClose && seqMaxLen > 0 && seqSizes.len() < seqMaxLen {
+      seqRel.push(tRel)
+      seqIats.push(dt)
+      seqSizes.push(length.toFloat())
+      var dir = 1.0
+      if !forward {
+        dir = 0.0 - 1.0
+      }
+      seqDirs.push(dir)
+    }
+    gen = gen + 1
+    return finOrRst
+  }
+
+  fun finalize(reason: String) mut -> Unit {
+    if closed {
+      return
+    }
+    terminationReason = reason
+    endRaw = lastSeenRaw.clone()
+    endNs = lastSeenNs
+    var d = lastSeenEpoch - startEpoch
+    if d < 0.0 {
+      d = 0.0
+    }
+    duration = d
+    if tcpFlags.len() > 1 {
+      tcpFlags.sort()
+    }
+    var comma = ","
+    tcpFlagsSeenCsv = text_util.joinStrings(ref this.tcpFlags, ref comma)
+    if raknetMsgs.len() > 1 {
+      raknetMsgs.sort()
+    }
+    raknetMsgsCsv = text_util.joinStrings(ref this.raknetMsgs, ref comma)
+    if raknetUnknownIds.len() > 1 {
+      raknetUnknownIds.sort()
+    }
+    raknetUnknownIdsCsv = text_util.joinStrings(ref this.raknetUnknownIds, ref comma)
+    closed = true
+  }
+
+  fun idleExpired(now: Float) -> Bool {
+    return now - lastSeenEpoch >= timeoutIdle.toFloat()
+  }
+
+  fun activeExpired(now: Float) -> Bool {
+    return now - startEpoch >= timeoutActive.toFloat()
+  }
+}
+
+fun histBinIndex(length: Int, edges: ref List<Int>) -> Int {
+  var value = length
+  if value < 0 {
+    value = 0
+  }
+  var idx = -1
+  var i = 0
+  while i < edges.len() {
+    if edges[i] <= value {
+      idx = i
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if idx < 0 {
+    idx = 0
+  }
+  return idx
+}
+
+pub fun makeFlow(
+  key: String,
+  flowId: Int,
+  protoFamily: String,
+  startEpoch: Float,
+  startNs: Int,
+  startRaw: String,
+  initiatorIp: String,
+  initiatorPort: Int,
+  responderIp: String,
+  responderPort: Int,
+  quicCid: String,
+  raknetFlag: Bool,
+  raknetPhase: String,
+  raknetEstablished: Bool,
+  timeoutIdle: Int,
+  timeoutActive: Int,
+  timeWindowCount: Int,
+  histBinCount: Int
+) -> Flow {
+  var flags: List<String> = list()
+  var msgs: List<String> = list()
+  var unknownIds: List<String> = list()
+  var windows: List<WindowAcc> = list()
+  var w = 0
+  while w < timeWindowCount {
+    windows.push(WindowAcc(IatAcc()))
+    w = w + 1
+  }
+  var histAll: List<Int> = list()
+  var hist1s: List<Int> = list()
+  var hist5s: List<Int> = list()
+  var h = 0
+  while h < histBinCount {
+    histAll.push(0)
+    hist1s.push(0)
+    hist5s.push(0)
+    h = h + 1
+  }
+  var seqRel: List<Float> = list()
+  var seqIats: List<Float> = list()
+  var seqSizes: List<Float> = list()
+  var seqDirs: List<Float> = list()
+  var lastRaw = startRaw.clone()
+  return Flow(
+    key,
+    flowId,
+    protoFamily,
+    startEpoch,
+    startNs,
+    startRaw,
+    initiatorIp,
+    initiatorPort,
+    responderIp,
+    responderPort,
+    quicCid,
+    raknetFlag,
+    raknetPhase,
+    raknetEstablished,
+    timeoutIdle,
+    timeoutActive,
+    flags,
+    msgs,
+    unknownIds,
+    windows,
+    IatAcc(),
+    histAll,
+    hist1s,
+    hist5s,
+    seqRel,
+    seqIats,
+    seqSizes,
+    seqDirs,
+    startEpoch,
+    startNs,
+    lastRaw
+  )
+}
+
+fun heapEntryLess(d1: Float, g1: Int, i1: Int, d2: Float, g2: Int, i2: Int) -> Bool {
+  if d1 < d2 {
+    return true
+  }
+  if d1 > d2 {
+    return false
+  }
+  if g1 < g2 {
+    return true
+  }
+  if g1 > g2 {
+    return false
+  }
+  return i1 < i2
+}
+
+pub class TimeoutHeap(
+  var deadlines: List<Float>,
+  var gens: List<Int>,
+  var indices: List<Int>,
+  var lastPoppedGen: Int = 0
+) {
+  fun isEmpty() -> Bool {
+    return deadlines.len() == 0
+  }
+
+  fun peek() -> Float {
+    return deadlines[0]
+  }
+
+  fun push(deadline: Float, gen: Int, index: Int) mut -> Unit {
+    deadlines.push(deadline)
+    gens.push(gen)
+    indices.push(index)
+    var child = deadlines.len() - 1
+    while child > 0 {
+      var parent = (child - 1) / 2
+      if !heapEntryLess(deadlines[child], gens[child], indices[child], deadlines[parent], gens[parent], indices[parent]) {
+        break
+      }
+      var td = deadlines[parent]
+      deadlines[parent] = deadlines[child]
+      deadlines[child] = td
+      var tg = gens[parent]
+      gens[parent] = gens[child]
+      gens[child] = tg
+      var ti = indices[parent]
+      indices[parent] = indices[child]
+      indices[child] = ti
+      child = parent
+    }
+  }
+
+  fun pop() mut -> Int {
+    var result = indices[0]
+    lastPoppedGen = gens[0]
+    var last = deadlines.len() - 1
+    deadlines[0] = deadlines[last]
+    gens[0] = gens[last]
+    indices[0] = indices[last]
+    var removedDeadline = deadlines.pop()
+    var removedGen = gens.pop()
+    var removedIndex = indices.pop()
+    var parent = 0
+    var size = deadlines.len()
+    var done = false
+    while !done {
+      var left = parent * 2 + 1
+      var right = left + 1
+      var smallest = parent
+      if left < size && heapEntryLess(deadlines[left], gens[left], indices[left], deadlines[smallest], gens[smallest], indices[smallest]) {
+        smallest = left
+      }
+      if right < size && heapEntryLess(deadlines[right], gens[right], indices[right], deadlines[smallest], gens[smallest], indices[smallest]) {
+        smallest = right
+      }
+      if smallest == parent {
+        done = true
+      } else {
+        var td = deadlines[parent]
+        deadlines[parent] = deadlines[smallest]
+        deadlines[smallest] = td
+        var tg = gens[parent]
+        gens[parent] = gens[smallest]
+        gens[smallest] = tg
+        var ti = indices[parent]
+        indices[parent] = indices[smallest]
+        indices[smallest] = ti
+        parent = smallest
+      }
+    }
+    return result
+  }
+}
+
+fun compareIpStrings(a: ref String, b: ref String) -> Int {
+  var n = a.len()
+  if b.len() < n {
+    n = b.len()
+  }
+  var i = 0
+  while i < n {
+    if a[i] < b[i] {
+      return -1
+    }
+    if a[i] > b[i] {
+      return 1
+    }
+    i = i + 1
+  }
+  if a.len() < b.len() {
+    return -1
+  }
+  if a.len() > b.len() {
+    return 1
+  }
+  return 0
+}
+
+pub class Extractor(
+  var active: Map<String, Int>,
+  var flows: List<Flow>,
+  var finished: List<Int>,
+  var idleHeap: TimeoutHeap,
+  var activeHeap: TimeoutHeap,
+  var nextFlowId: Int,
+  var idleTimeout: Int,
+  var activeTimeout: Int,
+  var timeWindows: List<Float>,
+  var histEdges: List<Int>,
+  var seqMaxLen: Int,
+  var timeoutProtos: List<String>,
+  var timeoutIdles: List<Int>,
+  var timeoutActives: List<Int>
+) {
+  fun closeIndex(idx: Int, reason: String) mut -> Unit {
+    if flows[idx].closed {
+      return
+    }
+    var key = flows[idx].key.clone()
+    active.remove(ref key)
+    flows[idx].finalize(reason)
+    finished.push(idx)
+  }
+
+  fun closeActive(key: ref String, reason: String) mut -> Unit {
+    var found = active.get(key)
+    if found.isNone() {
+      return
+    }
+    var idx = found.unwrap()
+    this.closeIndex(idx, reason)
+  }
+
+  fun drainTimeouts(now: Float) mut -> Unit {
+    while !idleHeap.isEmpty() && idleHeap.peek() <= now {
+      var idx = idleHeap.pop()
+      var poppedGen = idleHeap.lastPoppedGen
+      if !flows[idx].closed && flows[idx].gen == poppedGen && flows[idx].idleExpired(now) {
+        this.closeIndex(idx, "idle_timeout")
+      }
+    }
+    while !activeHeap.isEmpty() && activeHeap.peek() <= now {
+      var idx = activeHeap.pop()
+      if !flows[idx].closed && flows[idx].activeExpired(now) {
+        this.closeIndex(idx, "active_timeout")
+      }
+    }
+  }
+
+  fun processPacket(
+    sip: ref String,
+    dip: ref String,
+    proto: ref String,
+    tsEpoch: Float,
+    tsRaw: ref String,
+    tsNs: Int,
+    info: ref packet.PacketInfo,
+    lengthValid: Bool,
+    length: Int
+  ) mut -> Unit {
+    var protoUpper = proto.toUpper()
+    var key = ""
+    var quicKey = false
+    if (protoUpper == "QUIC" || protoUpper == "GQUIC" || protoUpper == "HTTP3") && info.quicCid != "" {
+      key = "('QUIC_CID', '" + info.quicCid + "')"
+      quicKey = true
+    } else {
+      var firstPort = 0
+      var secondPort = 0
+      var firstIp = ""
+      var secondIp = ""
+      var useFirst = true
+      if protoUpper == "TCP" || protoUpper == "UDP" {
+        var sp = 0
+        if info.srcPort > 0 {
+          sp = info.srcPort
+        }
+        var dp = 0
+        if info.dstPort > 0 {
+          dp = info.dstPort
+        }
+        var cmp = compareIpStrings(sip, dip)
+        if cmp < 0 {
+          useFirst = true
+        } else if cmp == 0 {
+          useFirst = sp <= dp
+        } else {
+          useFirst = false
+        }
+        if useFirst {
+          firstPort = sp
+          secondPort = dp
+        } else {
+          firstPort = dp
+          secondPort = sp
+        }
+      } else {
+        var cmp = compareIpStrings(sip, dip)
+        useFirst = cmp <= 0
+      }
+      if useFirst {
+        firstIp = sip.clone()
+        secondIp = dip.clone()
+      } else {
+        firstIp = dip.clone()
+        secondIp = sip.clone()
+      }
+      key = "('" + protoUpper + "', ('" + firstIp + "', " + firstPort + "), ('" + secondIp + "', " + secondPort + "))"
+    }
+    this.drainTimeouts(tsEpoch)
+    var found = active.get(ref key)
+    var idx = 0
+    if found.isNone() {
+      nextFlowId = nextFlowId + 1
+      var protoFamily = protoUpper.clone()
+      if info.isRaknet {
+        protoFamily = "RAKNET"
+      } else if quicKey {
+        protoFamily = "QUIC"
+      }
+      var flowIdle = idleTimeout
+      var flowActive = activeTimeout
+      var ti = 0
+      while ti < timeoutProtos.len() {
+        if timeoutProtos[ti] == protoFamily {
+          flowIdle = timeoutIdles[ti]
+          flowActive = timeoutActives[ti]
+        }
+        ti = ti + 1
+      }
+      var initPort = -1
+      if info.srcPort > 0 {
+        initPort = info.srcPort
+      }
+      var respPort = -1
+      if info.dstPort > 0 {
+        respPort = info.dstPort
+      }
+      var newFlow = makeFlow(
+        key.clone(),
+        nextFlowId,
+        protoFamily,
+        tsEpoch,
+        tsNs,
+        tsRaw.clone(),
+        sip.clone(),
+        initPort,
+        dip.clone(),
+        respPort,
+        info.quicCid.clone(),
+        info.isRaknet,
+        info.raknetPhase.clone(),
+        info.raknetEstablish,
+        flowIdle,
+        flowActive,
+        timeWindows.len(),
+        histEdges.len()
+      )
+      idx = flows.len()
+      flows.push(newFlow)
+      active.insert(key.clone(), idx)
+      activeHeap.push(tsEpoch + flowActive.toFloat(), 0, idx)
+    } else {
+      idx = found.unwrap()
+    }
+    if !lengthValid {
+      return
+    }
+    var finOrRst = flows[idx].recordPacket(info, sip, tsEpoch, tsRaw, tsNs, length, ref this.timeWindows, ref this.histEdges, seqMaxLen)
+    if info.isRaknet && info.raknetClose {
+      var reason = "raknet_close_event:"
+      if info.raknetMsg != "" {
+        reason = reason + info.raknetMsg
+      } else {
+        reason = reason + info.raknetMsgId
+      }
+      this.closeActive(ref key, reason)
+    }
+    if finOrRst {
+      this.closeActive(ref key, "tcp_fin_or_rst")
+    }
+    if !flows[idx].closed {
+      idleHeap.push(flows[idx].lastSeenEpoch + flows[idx].timeoutIdle.toFloat(), flows[idx].gen, idx)
+    }
+  }
+
+  fun closeAllEof() mut -> Unit {
+    var i = 0
+    while i < flows.len() {
+      if !flows[i].closed {
+        this.closeIndex(i, "eof")
+      }
+      i = i + 1
+    }
+  }
+}

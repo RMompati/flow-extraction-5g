@@ -1,0 +1,166 @@
+import time_util
+import raknet
+import packet
+import flow
+
+fun makeTestExtractor() -> flow.Extractor {
+  var windows: List<Float> = list(0.5, 1.0, 2.0, 3.0, 5.0, 10.0)
+  var edges: List<Int> = list(0, 64, 128, 256, 512, 1024, 1500, 9000)
+  var idleDeadlines: List<Float> = list()
+  var idleGens: List<Int> = list()
+  var idleIndices: List<Int> = list()
+  var activeDeadlines: List<Float> = list()
+  var activeGens: List<Int> = list()
+  var activeIndices: List<Int> = list()
+  var timeoutProtos: List<String> = list("UDP", "QUIC", "GQUIC", "RAKNET", "TCP")
+  var timeoutIdles: List<Int> = list(30, 30, 30, 30, 60)
+  var timeoutActives: List<Int> = list(60, 60, 60, 60, 3600)
+  var active: Map<String, Int> = Map()
+  var flows: List<flow.Flow> = list()
+  var finished: List<Int> = list()
+  return flow.Extractor(
+    active,
+    flows,
+    finished,
+    flow.TimeoutHeap(idleDeadlines, idleGens, idleIndices),
+    flow.TimeoutHeap(activeDeadlines, activeGens, activeIndices),
+    0,
+    60,
+    300,
+    windows,
+    edges,
+    100,
+    timeoutProtos,
+    timeoutIdles,
+    timeoutActives
+  )
+}
+
+fun send(
+  ex: mut ref flow.Extractor,
+  tables: ref raknet.RaknetTables,
+  sip: ref String,
+  dip: ref String,
+  proto: ref String,
+  infoText: ref String,
+  tsText: ref String,
+  length: Int
+) -> Unit {
+  var tsOpt = time_util.parseTimestampFull(tsText)
+  if tsOpt.isNone() {
+    panic("bad timestamp")
+  }
+  var ts = tsOpt.unwrap()
+  var info = packet.parseInfo(infoText, tables)
+  ex.processPacket(sip, dip, proto, ts.epoch, ref ts.raw, ts.ns, ref info, true, length)
+}
+
+fun test_packet_ports_and_flags() -> Unit {
+  var tables = raknet.makeTables()
+  var info = "1000  >  80 [SYN, ACK, SYN] Seq=0"
+  var parsed = packet.parseInfo(ref info, ref tables)
+  assert(parsed.srcPort == 1000)
+  assert(parsed.dstPort == 80)
+  assert(parsed.tcpFlags.len() == 2)
+  assert(parsed.tcpFlags[0] == "SYN")
+  assert(parsed.tcpFlags[1] == "ACK")
+  assert(!parsed.isRaknet)
+}
+
+fun test_packet_quic_and_raknet_quirks() -> Unit {
+  var tables = raknet.makeTables()
+  var cidInfo = "DCID: 0x4713018d56302b53, SCID: 0xabc"
+  var cidParsed = packet.parseInfo(ref cidInfo, ref tables)
+  assert(cidParsed.quicCid == "4713018d56302b53")
+
+  var pingInfo = "Unconnected Ping Open Connections"
+  var ping = packet.parseInfo(ref pingInfo, ref tables)
+  assert(ping.isRaknet)
+  assert(ping.raknetMsg == "ID_UNCONNECTED_PING")
+  assert(ping.raknetPhase == "handshake")
+
+  var unknownInfo = "Unknown message ID: 0x42"
+  var unknown = packet.parseInfo(ref unknownInfo, ref tables)
+  assert(unknown.raknetMsg == "UNKNOWN_0x42")
+  assert(unknown.raknetUnknownId == "0x42")
+  assert(unknown.raknetPhase == "system")
+}
+
+fun test_compat_window_break_after_first_window() -> Unit {
+  var tables = raknet.makeTables()
+  var ex = makeTestExtractor()
+  var sip = "10.0.0.1"
+  var dip = "10.0.0.2"
+  var proto = "TCP"
+  var info = "1000 > 80 [ACK] Len=0"
+  var t1 = "2022-01-01 00:00:00.000000"
+  var t2 = "2022-01-01 00:00:00.600000"
+  send(ref mut ex, ref tables, ref sip, ref dip, ref proto, ref info, ref t1, 40)
+  send(ref mut ex, ref tables, ref sip, ref dip, ref proto, ref info, ref t2, 40)
+  assert(ex.flows.len() == 1)
+  assert(ex.flows[0].windows[0].pkts == 1)
+  assert(ex.flows[0].windows[1].pkts == 1)
+  assert(ex.flows[0].windows[5].pkts == 1)
+  assert(ex.flows[0].seqRel.len() == 2)
+}
+
+fun test_idle_timeout_closes_and_recreates() -> Unit {
+  var tables = raknet.makeTables()
+  var ex = makeTestExtractor()
+  var sip = "10.0.0.1"
+  var dip = "10.0.0.2"
+  var proto = "TCP"
+  var info = "1000 > 80 [ACK] Len=0"
+  var t1 = "2022-01-01 00:00:00.000000"
+  var t2 = "2022-01-01 00:01:01.000000"
+  send(ref mut ex, ref tables, ref sip, ref dip, ref proto, ref info, ref t1, 40)
+  send(ref mut ex, ref tables, ref sip, ref dip, ref proto, ref info, ref t2, 40)
+  assert(ex.flows.len() == 2)
+  assert(ex.flows[0].terminationReason == "idle_timeout")
+  assert(ex.flows[0].totalPackets == 1)
+  assert(ex.flows[1].flowId == 2)
+  ex.closeAllEof()
+  assert(ex.finished.len() == 2)
+  assert(ex.flows[1].terminationReason == "eof")
+}
+
+fun test_protocol_timeouts_are_applied() -> Unit {
+  var tables = raknet.makeTables()
+  var ex = makeTestExtractor()
+  var sip = "10.0.0.1"
+  var dip = "10.0.0.2"
+  var t = "2022-01-01 00:00:00.000000"
+  var udp = "UDP"
+  var udpInfo = "4500 > 5000 Len=100"
+  send(ref mut ex, ref tables, ref sip, ref dip, ref udp, ref udpInfo, ref t, 100)
+  assert(ex.flows[0].timeoutIdle == 30)
+  assert(ex.flows[0].timeoutActive == 60)
+  var tcp = "TCP"
+  var tcpInfo = "4501 > 5001 [ACK] Len=0"
+  send(ref mut ex, ref tables, ref sip, ref dip, ref tcp, ref tcpInfo, ref t, 40)
+  assert(ex.flows[1].timeoutIdle == 60)
+  assert(ex.flows[1].timeoutActive == 3600)
+}
+
+fun test_raknet_close_updates_windows_and_histograms() -> Unit {
+  var tables = raknet.makeTables()
+  var ex = makeTestExtractor()
+  var sip = "10.0.0.1"
+  var dip = "10.0.0.2"
+  var proto = "RakNet"
+  var firstInfo = "Open Connection Reply 1"
+  var closeInfo = "Connection Banned"
+  var t1 = "2022-01-01 00:00:00.000000"
+  var t2 = "2022-01-01 00:00:00.100000"
+  send(ref mut ex, ref tables, ref sip, ref dip, ref proto, ref firstInfo, ref t1, 55)
+  send(ref mut ex, ref tables, ref sip, ref dip, ref proto, ref closeInfo, ref t2, 120)
+  assert(ex.flows.len() == 1)
+  assert(ex.flows[0].totalPackets == 2)
+  assert(ex.flows[0].terminationReason == "raknet_close_event:ID_CONNECTION_BANNED")
+  assert(ex.flows[0].windows[0].pkts == 2)
+  assert(ex.flows[0].windows[0].iat.count == 0)
+  assert(ex.flows[0].histAll[0] == 1)
+  assert(ex.flows[0].histAll[1] == 1)
+  assert(ex.flows[0].seqRel.len() == 1)
+  assert(ex.flows[0].gen == 2)
+}
